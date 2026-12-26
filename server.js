@@ -1,0 +1,25 @@
+const http=require('http'), fs=require('fs'), path=require('path'), crypto=require('crypto');
+const questions=require('./questions'); const rooms=new Map();const PORT=Number(process.env.PORT)||3000;
+const norm=s=>String(s||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/[^a-z0-9]/g,'');
+const token=()=>crypto.randomBytes(16).toString('hex');
+const shuffled=a=>{a=[...a];for(let i=a.length-1;i>0;i--){let j=crypto.randomInt(i+1);[a[i],a[j]]=[a[j],a[i]]}return a};
+function pick(){return shuffled(questions).slice(0,7)}
+function player(name){return {id:token(),name:String(name||'Lovas').trim().slice(0,24)||'Lovas',score:0,answer:null,history:[]}}
+function begin(r){r.round++;r.phase='play';r.deadline=Date.now()+r.seconds*1000;r.players.forEach(p=>p.answer=null)}
+function resolve(r){if(r.phase!=='play')return; const counts={};r.players.forEach(p=>{if(p.answer)counts[p.answer.name]=(counts[p.answer.name]||0)+1});r.players.forEach(p=>{const a=p.answer;const n=a?counts[a.name]:0;const points=a?Math.max(1,Math.round(a.points/n)):0;p.score+=points;p.history.push({question:r.set[r.round].prompt,answer:a?.name||'—',base:a?.points||0,points,duplicates:n})});r.phase='reveal';r.deadline=Date.now()+5000;}
+function advance(r){const now=Date.now();if(r.phase==='play'&&(now>=r.deadline||r.players.every(p=>p.answer)))resolve(r);else if(r.phase==='reveal'&&now>=r.deadline){if(r.round===r.set.length-1)r.phase='end';else begin(r)}}
+function view(r,p){advance(r);const q=r.set?.[r.round];return {links:[],code:r.code,host:p.id===r.host,phase:r.phase,round:r.round+1,total:r.set?.length||7,seconds:r.seconds,deadline:r.deadline||0,now:Date.now(),category:q?.category,prompt:q?.prompt,me:{name:p.name,score:p.score,locked:!!p.answer,history:p.history},players:r.players.map(x=>({name:x.name,score:x.score,ready:!!x.answer,me:x.id===p.id,last:r.phase==='reveal'||r.phase==='end'?x.history.at(-1):undefined})),answers:r.phase==='reveal'?q.answers.map(({name,points})=>({name,points})).sort((a,b)=>b.points-a.points):undefined}}
+const send=(res,status,data)=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'});res.end(JSON.stringify(data))};
+async function body(req){let s='';for await(const c of req){s+=c;if(s.length>8192)throw Error('Túl nagy kérés.')}return JSON.parse(s||'{}')}
+const server=http.createServer(async(req,res)=>{try{const u=new URL(req.url,'http://localhost');if(u.pathname==='/'){res.writeHead(200,{'Content-Type':'text/html; charset=utf-8'});return res.end(fs.readFileSync(path.join(__dirname,'index.html')))}if(u.pathname==='/favicon.ico'){res.writeHead(204);return res.end()}
+if(!u.pathname.startsWith('/api/'))return send(res,404,{error:'Nincs ilyen oldal.'});if(req.method!=='POST')return send(res,405,{error:'POST required'});const b=await body(req);const act=u.pathname.slice(5);
+if(act==='create'){if(rooms.size>=1000)throw Error('A szerver megtelt.');let code;do{code=crypto.randomBytes(3).toString('hex').toUpperCase()}while(rooms.has(code));const p=player(b.name),r={code,host:p.id,players:[p],phase:'lobby',round:-1,seconds:[15,20,30,45,60].includes(+b.seconds)?+b.seconds:20,created:Date.now()};rooms.set(code,r);return send(res,200,{code,id:p.id})}
+const r=rooms.get(String(b.code||'').toUpperCase());if(!r)return send(res,404,{error:'Nem található a szoba. Ellenőrizd a kódot!'});
+if(act==='join'){if(r.phase!=='lobby')throw Error('A játék már elkezdődött.');if(r.players.length>=16)throw Error('A szoba megtelt.');const p=player(b.name);if(r.players.some(x=>norm(x.name)===norm(p.name)))throw Error('Ez a név már foglalt.');r.players.push(p);return send(res,200,{code:r.code,id:p.id})}
+const p=r.players.find(x=>x.id===b.id);if(!p)return send(res,403,{error:'Nem vagy a szoba tagja.'});advance(r);
+if(act==='start'||act==='restart'){if(p.id!==r.host)throw Error('Csak a szobagazda indíthat.');if(act==='start'&&r.phase!=='lobby'||act==='restart'&&r.phase!=='end')throw Error('Most nem indítható.');r.set=pick();r.round=-1;r.players.forEach(x=>{x.score=0;x.history=[]});begin(r)}
+else if(act==='answer'){if(r.phase!=='play'||+b.round!==r.round+1)throw Error('Ez a kör már véget ért.');if(p.answer)throw Error('Már válaszoltál.');const s=norm(b.answer);const a=r.set[r.round].answers.find(x=>[x.name,...x.aliases].some(y=>norm(y)===s));if(!a)throw Error('Ezt a választ nem ismeri a játék. Próbálkozz újra!');p.answer=a;advance(r)}
+else if(act==='next'){if(p.id!==r.host||r.phase!=='reveal')throw Error('Most nem léptethető.');r.deadline=0;advance(r)}else if(act!=='state')return send(res,404,{error:'Ismeretlen művelet.'});return send(res,200,view(r,p));
+}catch(e){return send(res,400,{error:e.message||'Hiba történt.'})}});
+setInterval(()=>{for(const r of rooms.values()){advance(r);if(Date.now()-r.created>12*3600*1000)rooms.delete(r.code)}},500).unref();
+server.listen(PORT,'0.0.0.0',()=>console.log('Jorvik Rare listening on '+PORT));
